@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -209,10 +208,8 @@ function pandasEwm(values, period, alpha = null) {
 }
 
 /*
-  Exact indicator calculation structure based on
+  Indicator calculation structure based on
   the supplied Python calculate_indicators().
-
-  Output property names follow the Python columns.
 */
 function calculate(data) {
   const close = data.map(c => c.close);
@@ -239,10 +236,7 @@ function calculate(data) {
     }
   }
 
-  // --------------------------------------------------
   // EMA: Python ewm(span=period, adjust=False)
-  // --------------------------------------------------
-
   for (const period of [5, 9, 12, 23]) {
     const result = pandasEwm(close, period);
 
@@ -251,10 +245,7 @@ function calculate(data) {
     });
   }
 
-  // --------------------------------------------------
   // RSI: Python Wilder-style EWM
-  // --------------------------------------------------
-
   const gains = Array(close.length).fill(NaN);
   const losses = Array(close.length).fill(NaN);
 
@@ -289,10 +280,7 @@ function calculate(data) {
     c.rsi_14 = rsi;
   });
 
-  // --------------------------------------------------
   // MACD: Python EWM 12 / 26 / 9
-  // --------------------------------------------------
-
   const fast = pandasEwm(close, 12);
   const slow = pandasEwm(close, 26);
 
@@ -311,10 +299,7 @@ function calculate(data) {
     c.macd_histogram = macd[i] - macdSignal[i];
   });
 
-  // --------------------------------------------------
-  // Bollinger Bands: rolling 20, population std (ddof=0)
-  // --------------------------------------------------
-
+  // Bollinger Bands: rolling 20, population standard deviation
   for (let i = 0; i < data.length; i++) {
     if (i < 19) {
       data[i].bb_middle = NaN;
@@ -338,10 +323,7 @@ function calculate(data) {
     data[i].bb_lower = mean - 2 * deviation;
   }
 
-  // --------------------------------------------------
-  // ATR: Python true range + Wilder EWM
-  // --------------------------------------------------
-
+  // ATR: true range + Wilder EWM
   const trueRange = Array(close.length).fill(NaN);
 
   for (let i = 0; i < data.length; i++) {
@@ -365,11 +347,7 @@ function calculate(data) {
     c.atr_14 = atr[i];
   });
 
-  // --------------------------------------------------
-  // Supertrend: same final-band and direction loop
-  // as supplied Python implementation
-  // --------------------------------------------------
-
+  // Supertrend
   const midpoint = data.map(
     c => (c.high + c.low) / 2
   );
@@ -492,10 +470,7 @@ function calculateSignals(data, openPosition = null) {
     }
   }
 
-  // --------------------------------------------------
   // Strategy 1: EMA + RSI
-  // --------------------------------------------------
-
   const bullishEMA =
     current.ema_5 > current.ema_9 &&
     current.ema_9 > current.ema_12 &&
@@ -522,10 +497,7 @@ function calculateSignals(data, openPosition = null) {
     Number(bearishEMA) * 50 +
     Number(bearishRSI) * 50;
 
-  // --------------------------------------------------
   // Strategy 2: MACD + Supertrend
-  // --------------------------------------------------
-
   const bullishMACD =
     current.macd > current.macd_signal;
 
@@ -546,10 +518,7 @@ function calculateSignals(data, openPosition = null) {
     Number(bearishMACD) * 50 +
     Number(bearishSupertrend) * 50;
 
-  // --------------------------------------------------
   // Strategy 3: Bollinger + Candlestick
-  // --------------------------------------------------
-
   const bullishEngulfing =
     previous.close < previous.open &&
     current.close > current.open &&
@@ -576,11 +545,7 @@ function calculateSignals(data, openPosition = null) {
     Number(bearishBollinger) * 50 +
     Number(bearishEngulfing) * 50;
 
-  // --------------------------------------------------
-  // Combined score: equal-weight average
-  // Python _score() uses int(), i.e. truncation.
-  // --------------------------------------------------
-
+  // Equal-weight combined score
   const bullishScores = [
     emaRSIBull,
     macdSupertrendBull,
@@ -603,10 +568,7 @@ function calculateSignals(data, openPosition = null) {
     bearishScores.length
   );
 
-  // --------------------------------------------------
   // Entry signal
-  // --------------------------------------------------
-
   let signal = "NO SIGNAL";
 
   if (
@@ -621,10 +583,7 @@ function calculateSignals(data, openPosition = null) {
     signal = "BUY PE";
   }
 
-  // --------------------------------------------------
   // Reversal monitoring
-  // --------------------------------------------------
-
   let reversalScore = null;
   let reversalAlert = false;
 
@@ -661,21 +620,16 @@ function calculateSignals(data, openPosition = null) {
 
 /*
   CSV parser for the supplied BANK NIFTY dataset.
+  Parses timestamps numerically, so 9:15 and 10:00 sort correctly.
 */
 function parseCSV(text) {
-  
-function parseCSV(text) {
-  const lines = text.trim().split(/\r?\n/);
+  const lines = String(text).replace(/^\uFEFF/, "").trim().split(/\r?\n/);
 
   if (lines.length < 3) {
     throw new Error("CSV has too few rows.");
   }
 
-  const headers = lines[0]
-    .replace(/^\uFEFF/, "")
-    .split(",")
-    .map(s => s.trim().toLowerCase());
-
+  const headers = lines[0].split(",").map(s => s.trim().toLowerCase());
   const find = name => headers.indexOf(name);
 
   const cols = {
@@ -688,21 +642,19 @@ function parseCSV(text) {
   };
 
   if (Object.values(cols).some(v => v < 0)) {
-    throw new Error(
-      "Expected Date, Time, Open, High, Low and Close columns."
-    );
+    throw new Error("Expected Date, Time, Open, High, Low and Close columns.");
   }
 
   const rows = [];
   let previousTimestamp = -Infinity;
 
   for (let i = 1; i < lines.length; i++) {
-    if (!lines[i].trim()) continue;
+    const line = lines[i].trim();
+    if (!line) continue;
 
-    const a = lines[i].split(",");
-
+    const a = line.split(",");
     if (a.length <= Math.max(...Object.values(cols))) {
-      continue;
+      throw new Error("Missing CSV fields at row " + (i + 1));
     }
 
     const d = a[cols.date].trim();
@@ -723,10 +675,7 @@ function parseCSV(text) {
     const minute = Number(timeMatch[2]);
     const second = Number(timeMatch[3]);
 
-    const timestamp = Date.UTC(
-      year, month - 1, day, hour, minute, second
-    );
-
+    const timestamp = Date.UTC(year, month - 1, day, hour, minute, second);
     const check = new Date(timestamp);
 
     if (
@@ -739,9 +688,7 @@ function parseCSV(text) {
     }
 
     if (timestamp <= previousTimestamp) {
-      throw new Error(
-        "Duplicate or out-of-order candle at CSV row " + (i + 1)
-      );
+      throw new Error("Duplicate or out-of-order candle at CSV row " + (i + 1));
     }
 
     previousTimestamp = timestamp;
@@ -754,24 +701,25 @@ function parseCSV(text) {
         String(hour).padStart(2, "0") + ":" +
         String(minute).padStart(2, "0") + ":" +
         String(second).padStart(2, "0"),
-
       timestamp,
-
       open: number(a[cols.open]),
       high: number(a[cols.high]),
       low: number(a[cols.low]),
       close: number(a[cols.close])
     };
 
-    if (
-      ![
-        candle.open,
-        candle.high,
-        candle.low,
-        candle.close
-      ].every(Number.isFinite)
-    ) {
+    if (![candle.open, candle.high, candle.low, candle.close].every(Number.isFinite)) {
       throw new Error("Invalid OHLC value at CSV row " + (i + 1));
+    }
+
+    if (
+      candle.open <= 0 || candle.high <= 0 ||
+      candle.low <= 0 || candle.close <= 0 ||
+      candle.high < candle.low ||
+      candle.high < candle.open || candle.high < candle.close ||
+      candle.low > candle.open || candle.low > candle.close
+    ) {
+      throw new Error("Invalid OHLC range at CSV row " + (i + 1));
     }
 
     rows.push(candle);
@@ -779,64 +727,6 @@ function parseCSV(text) {
 
   if (rows.length < 50) {
     throw new Error("Not enough valid candles found.");
-  }
-
-  return rows;
-}
-
-  }
-
-  const rows = [];
-
-  for (let i = 1; i < lines.length; i++) {
-    const a = lines[i].split(",");
-
-    if (a.length <= Math.max(...Object.values(cols))) {
-      continue;
-    }
-
-    const d = a[cols.date].trim();
-    const t = a[cols.time].trim();
-    const parts = d.split("-");
-
-    if (parts.length !== 3) {
-      continue;
-    }
-
-    const stamp =
-      parts[2] + "-" + parts[1] + "-" + parts[0] + " " + t;
-
-    const candle = {
-      date: stamp,
-      open: number(a[cols.open]),
-      high: number(a[cols.high]),
-      low: number(a[cols.low]),
-      close: number(a[cols.close])
-    };
-
-    if (
-      [
-        candle.open,
-        candle.high,
-        candle.low,
-        candle.close
-      ].every(Number.isFinite)
-    ) {
-      rows.push(candle);
-    }
-  }
-
-  if (rows.length < 50) {
-    throw new Error("Not enough valid candles found.");
-  }
-
-  // Ensure data is in chronological order and has no duplicates.
-  for (let i = 1; i < rows.length; i++) {
-    if (rows[i].date <= rows[i - 1].date) {
-      throw new Error(
-        "CSV candles must be in chronological order without duplicate timestamps."
-      );
-    }
   }
 
   return rows;
