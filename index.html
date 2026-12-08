@@ -141,250 +141,619 @@ canvas{width:100%;height:230px;display:block}
 </section>
 
 <div class="notice">
-  IMPORTANT: HISTORICAL DEMONSTRATION ONLY. This dashboard does not receive live market data. Its browser-based signal calculation is an illustrative indicator view, not a verified reproduction of the Python backtester. BANK NIFTY index points are not option premium returns. No real trades should be placed using these signals.
+  IMPORTANT: HISTORICAL DEMONSTRATION ONLY. This dashboard does not receive live market data. Its browser-based calculations are intended to reproduce the Python indicator and signal logic but still require independent numerical validation. BANK NIFTY index points are not option premium returns. No real trades should be placed using these signals.
 </div>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
+
 let candles = [];
 let index = 0;
 let timer = null;
 
-function number(v){
+function number(v) {
   const n = Number(v);
   return Number.isFinite(n) ? n : NaN;
 }
-function fmt(v){
+
+function fmt(v) {
   return Number.isFinite(v) ? v.toFixed(2) : "--";
 }
-function ema(values, period){
+
+// Pandas ewm(adjust=False, min_periods=N) equivalent.
+// Missing observations do not count towards min_periods.
+function pandasEwm(values, alpha, minPeriods) {
   const out = Array(values.length).fill(NaN);
-  let value = 0;
-  for(let i=0;i<values.length;i++){
-    if(i===period-1){
-      value=values.slice(0,period).reduce((a,b)=>a+b,0)/period;
-      out[i]=value;
-    } else if(i>=period){
-      value=values[i]*(2/(period+1))+value*(1-2/(period+1));
-      out[i]=value;
+  let value = NaN;
+  let count = 0;
+
+  for (let i = 0; i < values.length; i++) {
+    const x = values[i];
+
+    if (!Number.isFinite(x)) continue;
+
+    if (!Number.isFinite(value)) {
+      value = x;
+    } else {
+      value = alpha * x + (1 - alpha) * value;
+    }
+
+    count++;
+
+    if (count >= minPeriods) {
+      out[i] = value;
     }
   }
+
   return out;
 }
-function wilder(values, period){
-  const out=Array(values.length).fill(NaN);
-  let value=0;
-  for(let i=0;i<values.length;i++){
-    if(i===period-1){
-      value=values.slice(0,period).reduce((a,b)=>a+b,0)/period;
-      out[i]=value;
-    }else if(i>=period){
-      value=(value*(period-1)+values[i])/period;
-      out[i]=value;
+
+function calculate(data) {
+  const close = data.map(c => c.close);
+  const high = data.map(c => c.high);
+  const low = data.map(c => c.low);
+
+  // EMA: Python ewm(span=period, adjust=False, min_periods=period)
+  [5, 9, 12, 23].forEach(period => {
+    const values = pandasEwm(
+      close,
+      2 / (period + 1),
+      period
+    );
+
+    data.forEach((c, i) => {
+      c["ema" + period] = values[i];
+    });
+  });
+
+  // RSI: Python Wilder-style EWM.
+  const gains = close.map((v, i) =>
+    i === 0 ? NaN : Math.max(0, v - close[i - 1])
+  );
+
+  const losses = close.map((v, i) =>
+    i === 0 ? NaN : Math.max(0, close[i - 1] - v)
+  );
+
+  const avgGain = pandasEwm(gains, 1 / 14, 14);
+  const avgLoss = pandasEwm(losses, 1 / 14, 14);
+
+  data.forEach((c, i) => {
+    const g = avgGain[i];
+    const l = avgLoss[i];
+
+    if (!Number.isFinite(g) || !Number.isFinite(l)) {
+      c.rsi = NaN;
+    } else if (l === 0 && g > 0) {
+      c.rsi = 100;
+    } else if (g === 0 && l > 0) {
+      c.rsi = 0;
+    } else if (g === 0 && l === 0) {
+      c.rsi = 50;
+    } else {
+      c.rsi = 100 - 100 / (1 + g / l);
     }
+  });
+
+  // MACD: EMA 12 - EMA 26.
+  const fast = pandasEwm(close, 2 / 13, 12);
+  const slow = pandasEwm(close, 2 / 27, 26);
+
+  const macd = close.map((v, i) =>
+    Number.isFinite(fast[i]) && Number.isFinite(slow[i])
+      ? fast[i] - slow[i]
+      : NaN
+  );
+
+  // Python signal EMA uses valid MACD observations only.
+  const signal = pandasEwm(macd, 2 / 10, 9);
+
+  data.forEach((c, i) => {
+    c.macd = macd[i];
+    c.macdSignal = signal[i];
+    c.macdHistogram =
+      Number.isFinite(macd[i]) && Number.isFinite(signal[i])
+        ? macd[i] - signal[i]
+        : NaN;
+  });
+
+  // Bollinger Bands: rolling 20-period mean and population deviation.
+  data.forEach((c, i) => {
+    if (i < 19) {
+      c.bb = NaN;
+      c.bbUpper = NaN;
+      c.bbLower = NaN;
+      return;
+    }
+
+    const values = close.slice(i - 19, i + 1);
+    const mean = values.reduce((a, b) => a + b, 0) / 20;
+
+    const variance = values.reduce(
+      (sum, v) => sum + (v - mean) ** 2,
+      0
+    ) / 20;
+
+    const deviation = Math.sqrt(variance);
+
+    c.bb = mean;
+    c.bbUpper = mean + 2 * deviation;
+    c.bbLower = mean - 2 * deviation;
+  });
+
+  // True range.
+  const tr = close.map((v, i) => {
+    if (i === 0) return high[i] - low[i];
+
+    return Math.max(
+      high[i] - low[i],
+      Math.abs(high[i] - close[i - 1]),
+      Math.abs(low[i] - close[i - 1])
+    );
+  });
+
+  // ATR: Python Wilder-style EWM.
+  const atr = pandasEwm(tr, 1 / 14, 14);
+
+  data.forEach((c, i) => {
+    c.atr = atr[i];
+  });
+
+  // Supertrend: direct port of Python implementation.
+  const basicUpper = data.map(c =>
+    Number.isFinite(c.atr)
+      ? (c.high + c.low) / 2 + 3 * c.atr
+      : NaN
+  );
+
+  const basicLower = data.map(c =>
+    Number.isFinite(c.atr)
+      ? (c.high + c.low) / 2 - 3 * c.atr
+      : NaN
+  );
+
+  const finalUpper = [...basicUpper];
+  const finalLower = [...basicLower];
+
+  const direction = Array(data.length).fill(0);
+  const supertrend = Array(data.length).fill(NaN);
+
+  for (let i = 1; i < data.length; i++) {
+    if (!Number.isFinite(atr[i])) continue;
+    if (!Number.isFinite(finalUpper[i - 1])) continue;
+
+    if (
+      basicUpper[i] < finalUpper[i - 1] ||
+      close[i - 1] > finalUpper[i - 1]
+    ) {
+      finalUpper[i] = basicUpper[i];
+    } else {
+      finalUpper[i] = finalUpper[i - 1];
+    }
+
+    if (
+      basicLower[i] > finalLower[i - 1] ||
+      close[i - 1] < finalLower[i - 1]
+    ) {
+      finalLower[i] = basicLower[i];
+    } else {
+      finalLower[i] = finalLower[i - 1];
+    }
+
+    const previousDirection = direction[i - 1];
+    let currentDirection;
+
+    if (previousDirection === 0) {
+      currentDirection =
+        close[i] >= (high[i] + low[i]) / 2 ? 1 : -1;
+    } else if (previousDirection === 1) {
+      currentDirection =
+        close[i] < finalLower[i] ? -1 : 1;
+    } else {
+      currentDirection =
+        close[i] > finalUpper[i] ? 1 : -1;
+    }
+
+    direction[i] = currentDirection;
+
+    supertrend[i] =
+      currentDirection === 1
+        ? finalLower[i]
+        : finalUpper[i];
   }
-  return out;
-}
-function calculate(data){
-  const close=data.map(c=>c.close);
-  const high=data.map(c=>c.high);
-  const low=data.map(c=>c.low);
-  const open=data.map(c=>c.open);
 
-  [5,9,12,23].forEach(p=>{
-    const a=ema(close,p);
-    data.forEach((c,i)=>c["ema"+p]=a[i]);
+  data.forEach((c, i) => {
+    c.stDirection = direction[i];
+    c.supertrend = supertrend[i];
   });
+}
 
-  const gains=[],losses=[];
-  for(let i=0;i<close.length;i++){
-    const d=i===0?0:close[i]-close[i-1];
-    gains.push(Math.max(0,d));
-    losses.push(Math.max(0,-d));
+// Same strategy rules and score aggregation as Python signals.py.
+function scoreAt(i) {
+  const c = candles[i];
+  const p = candles[i - 1];
+
+  if (!p) return null;
+
+  const required = [
+    "open", "high", "low", "close",
+    "ema5", "ema9", "ema12", "ema23",
+    "rsi", "macd", "macdSignal", "bb",
+    "stDirection"
+  ];
+
+  if (
+    !required.every(k =>
+      Number.isFinite(c[k]) && Number.isFinite(p[k])
+    )
+  ) {
+    return null;
   }
-  const ag=wilder(gains,14), al=wilder(losses,14);
-  data.forEach((c,i)=>{
-    c.rsi=Number.isFinite(ag[i])?
-      (al[i]===0?(ag[i]===0?50:100):100-100/(1+ag[i]/al[i])):NaN;
-  });
 
-  const fast=ema(close,12), slow=ema(close,26);
-  const macd=close.map((v,i)=>fast[i]-slow[i]);
-  const validMacd=macd.map(v=>Number.isFinite(v)?v:0);
-  const sig=ema(validMacd,9);
-  data.forEach((c,i)=>{
-    c.macd=macd[i];
-    c.macdSignal=sig[i];
-  });
+  // Strategy 1: EMA + RSI.
+  const bullishEma =
+    c.ema5 > c.ema9 &&
+    c.ema9 > c.ema12 &&
+    c.ema12 > c.ema23;
 
-  data.forEach((c,i)=>{
-    if(i<19){c.bb=NaN;return;}
-    const arr=close.slice(i-19,i+1);
-    c.bb=arr.reduce((a,b)=>a+b,0)/20;
-  });
+  const bearishEma =
+    c.ema5 < c.ema9 &&
+    c.ema9 < c.ema12 &&
+    c.ema12 < c.ema23;
 
-  const tr=close.map((v,i)=>i===0?high[i]-low[i]:
-    Math.max(high[i]-low[i],Math.abs(high[i]-close[i-1]),Math.abs(low[i]-close[i-1])));
-  const atr=wilder(tr,14);
-  data.forEach((c,i)=>c.atr=atr[i]);
+  const bullishRsi = p.rsi <= 30 && c.rsi > 30;
+  const bearishRsi = p.rsi >= 70 && c.rsi < 70;
 
-  // Simplified Supertrend direction for visual demonstration.
-  let direction=0;
-  data.forEach((c,i)=>{
-    if(!Number.isFinite(c.atr)) {c.stDirection=0;return;}
-    const mid=(c.high+c.low)/2;
-    if(direction===0) direction=c.close>=mid?1:-1;
-    else if(direction===1 && c.close<mid-3*c.atr) direction=-1;
-    else if(direction===-1 && c.close>mid+3*c.atr) direction=1;
-    c.stDirection=direction;
-  });
-}
-function scoreAt(i){
-  const c=candles[i], p=candles[i-1];
-  if(!p || ![c.ema5,c.ema9,c.ema12,c.ema23,c.rsi,c.macd,c.macdSignal,c.bb,c.atr].every(Number.isFinite)
-    || ![p.rsi].every(Number.isFinite) || !c.stDirection) return null;
+  const emaRsiBull =
+    Number(bullishEma) * 50 + Number(bullishRsi) * 50;
 
-  const eb=+(c.ema5>c.ema9 && c.ema9>c.ema12 && c.ema12>c.ema23)*50
-    + +(p.rsi<=30 && c.rsi>30)*50;
-  const es=+(c.ema5<c.ema9 && c.ema9<c.ema12 && c.ema12<c.ema23)*50
-    + +(p.rsi>=70 && c.rsi<70)*50;
+  const emaRsiBear =
+    Number(bearishEma) * 50 + Number(bearishRsi) * 50;
 
-  const mb=+(c.macd>c.macdSignal)*50 + +(c.stDirection===1)*50;
-  const ms=+(c.macd<c.macdSignal)*50 + +(c.stDirection===-1)*50;
+  // Strategy 2: MACD + Supertrend.
+  const bullishMacd = c.macd > c.macdSignal;
+  const bearishMacd = c.macd < c.macdSignal;
 
-  const engulfBull=p.close<p.open && c.close>c.open && c.open<=p.close && c.close>=p.open;
-  const engulfBear=p.close>p.open && c.close<c.open && c.open>=p.close && c.close<=p.open;
-  const bbBull=+(c.close>c.bb)*50 + +engulfBull*50;
-  const bbBear=+(c.close<c.bb)*50 + +engulfBear*50;
+  const bullishSupertrend = c.stDirection === 1;
+  const bearishSupertrend = c.stDirection === -1;
 
-  const bull=Math.floor((eb+mb+bbBull)/3);
-  const bear=Math.floor((es+ms+bbBear)/3);
-  let signal="NO SIGNAL";
-  if(bull>=75 && bull>bear) signal="BUY CE";
-  if(bear>=75 && bear>bull) signal="BUY PE";
-  return {bull,bear,signal};
-}
-function parseCSV(text){
-  const lines=text.trim().split(/\r?\n/);
-  if(lines.length<3) throw Error("CSV has too few rows.");
-  const headers=lines[0].split(",").map(s=>s.trim().toLowerCase());
-  const find=(name)=>headers.indexOf(name);
-  const cols={
-    date:find("date"),time:find("time"),
-    open:find("open"),high:find("high"),
-    low:find("low"),close:find("close")
+  const macdSupertrendBull =
+    Number(bullishMacd) * 50 +
+    Number(bullishSupertrend) * 50;
+
+  const macdSupertrendBear =
+    Number(bearishMacd) * 50 +
+    Number(bearishSupertrend) * 50;
+
+  // Strategy 3: Bollinger + candlestick.
+  const bullishEngulfing =
+    p.close < p.open &&
+    c.close > c.open &&
+    c.open <= p.close &&
+    c.close >= p.open;
+
+  const bearishEngulfing =
+    p.close > p.open &&
+    c.close < c.open &&
+    c.open >= p.close &&
+    c.close <= p.open;
+
+  const bullishBollinger = c.close > c.bb;
+  const bearishBollinger = c.close < c.bb;
+
+  const bollingerCandleBull =
+    Number(bullishBollinger) * 50 +
+    Number(bullishEngulfing) * 50;
+
+  const bollingerCandleBear =
+    Number(bearishBollinger) * 50 +
+    Number(bearishEngulfing) * 50;
+
+  // Python int() truncates positive averages.
+  const bullishScore = Math.trunc(
+    (emaRsiBull + macdSupertrendBull + bollingerCandleBull) / 3
+  );
+
+  const bearishScore = Math.trunc(
+    (emaRsiBear + macdSupertrendBear + bollingerCandleBear) / 3
+  );
+
+  let signal = "NO SIGNAL";
+
+  if (bullishScore >= 75 && bullishScore > bearishScore) {
+    signal = "BUY CE";
+  } else if (bearishScore >= 75 && bearishScore > bullishScore) {
+    signal = "BUY PE";
+  }
+
+  return {
+    bull: bullishScore,
+    bear: bearishScore,
+    signal
   };
-  if(Object.values(cols).some(v=>v<0)) throw Error("Expected Date, Time, Open, High, Low and Close columns.");
-  const rows=[];
-  for(let i=1;i<lines.length;i++){
-    const a=lines[i].split(",");
-    if(a.length<=Math.max(...Object.values(cols))) continue;
-    const d=a[cols.date].trim(), t=a[cols.time].trim();
-    const parts=d.split("-");
-    if(parts.length!==3) continue;
-    const stamp=parts[2]+"-"+parts[1]+"-"+parts[0]+" "+t;
-    const c={
-      date:stamp,
-      open:number(a[cols.open]), high:number(a[cols.high]),
-      low:number(a[cols.low]), close:number(a[cols.close])
-    };
-    if(Object.values(c).slice(1).every(Number.isFinite)) rows.push(c);
+}
+
+function parseCSV(text) {
+  const lines = text.trim().split(/\r?\n/);
+
+  if (lines.length < 3) {
+    throw Error("CSV has too few rows.");
   }
-  if(rows.length<50) throw Error("Not enough valid candles found.");
+
+  const headers = lines[0].split(",")
+    .map(s => s.trim().toLowerCase());
+
+  const find = name => headers.indexOf(name);
+
+  const cols = {
+    date: find("date"),
+    time: find("time"),
+    open: find("open"),
+    high: find("high"),
+    low: find("low"),
+    close: find("close")
+  };
+
+  if (Object.values(cols).some(v => v < 0)) {
+    throw Error("Expected Date, Time, Open, High, Low and Close columns.");
+  }
+
+  const rows = [];
+
+  for (let i = 1; i < lines.length; i++) {
+    const a = lines[i].split(",");
+
+    if (a.length <= Math.max(...Object.values(cols))) continue;
+
+    const d = a[cols.date].trim();
+    const t = a[cols.time].trim();
+    const parts = d.split("-");
+
+    if (parts.length !== 3) continue;
+
+    const stamp =
+      parts[2] + "-" + parts[1] + "-" + parts[0] + " " + t;
+
+    const c = {
+      date: stamp,
+      open: number(a[cols.open]),
+      high: number(a[cols.high]),
+      low: number(a[cols.low]),
+      close: number(a[cols.close])
+    };
+
+    if (
+      Object.values(c).slice(1).every(Number.isFinite) &&
+      c.high >= c.low &&
+      c.high >= c.open &&
+      c.high >= c.close &&
+      c.low <= c.open &&
+      c.low <= c.close
+    ) {
+      rows.push(c);
+    }
+  }
+
+  if (rows.length < 50) {
+    throw Error("Not enough valid candles found.");
+  }
+
   return rows;
 }
-function render(){
-  if(!candles.length)return;
-  const c=candles[index], s=scoreAt(index);
-  $("price").textContent=fmt(c.close);
-  $("date").textContent=c.date;
-  $("bull").textContent=s?s.bull+"/100":"--";
-  $("bear").textContent=s?s.bear+"/100":"--";
-  $("signal").textContent=s?s.signal:"WAITING FOR INDICATORS";
-  $("signal").className=s?(s.signal==="BUY CE"?"green":s.signal==="BUY PE"?"red":"muted"):"muted";
-  $("signalInfo").textContent=s?"Illustrative browser score · historical candle close":"More historical candles are needed for indicator warm-up.";
 
-  ["ema5","ema9","ema12","ema23"].forEach(id=>$(id).textContent=fmt(c[id]));
-  $("ema5s").textContent=c.ema5>c.ema9?"Above EMA 9":"Below EMA 9";
-  $("rsi").textContent=fmt(c.rsi);
-  $("rsis").textContent=Number.isFinite(c.rsi)?(c.rsi>70?"Overbought":c.rsi<30?"Oversold":"Neutral"):"--";
-  $("macd").textContent=fmt(c.macd);
-  $("macds").textContent=Number.isFinite(c.macd)?(c.macd>c.macdSignal?"Bullish crossover position":"Bearish crossover position"):"--";
-  $("bb").textContent=fmt(c.bb);
-  $("bbs").textContent=Number.isFinite(c.bb)?(c.close>c.bb?"Above middle band":"Below middle band"):"--";
-  $("atr").textContent=fmt(c.atr);
-  $("st").textContent=c.stDirection===1?"UP":c.stDirection===-1?"DOWN":"--";
-  $("sts").textContent=c.stDirection===1?"Bullish direction":c.stDirection===-1?"Bearish direction":"--";
+function render() {
+  if (!candles.length) return;
 
-  $("counter").textContent=(index+1)+" / "+candles.length;
-  $("replay").value=index;
-  $("candleDate").textContent=c.date;
-  $("prev").disabled=index===0;
-  $("next").disabled=index===candles.length-1;
+  const c = candles[index];
+  const s = scoreAt(index);
+
+  $("price").textContent = fmt(c.close);
+  $("date").textContent = c.date;
+
+  $("bull").textContent = s ? s.bull + "/100" : "--";
+  $("bear").textContent = s ? s.bear + "/100" : "--";
+
+  $("signal").textContent =
+    s ? s.signal : "WAITING FOR INDICATORS";
+
+  $("signal").className = s
+    ? s.signal === "BUY CE" ? "green"
+      : s.signal === "BUY PE" ? "red"
+      : "muted"
+    : "muted";
+
+  $("signalInfo").textContent = s
+    ? "Python-aligned browser score · historical candle close"
+    : "Latest two candles need complete indicator values.";
+
+  ["ema5", "ema9", "ema12", "ema23"].forEach(id => {
+    $(id).textContent = fmt(c[id]);
+  });
+
+  $("ema5s").textContent =
+    Number.isFinite(c.ema5) && Number.isFinite(c.ema9)
+      ? c.ema5 > c.ema9 ? "Above EMA 9" : "Below EMA 9"
+      : "--";
+
+  $("rsi").textContent = fmt(c.rsi);
+
+  $("rsis").textContent = Number.isFinite(c.rsi)
+    ? c.rsi > 70 ? "Overbought"
+      : c.rsi < 30 ? "Oversold"
+      : "Neutral"
+    : "--";
+
+  $("macd").textContent = fmt(c.macd);
+
+  $("macds").textContent =
+    Number.isFinite(c.macd) && Number.isFinite(c.macdSignal)
+      ? c.macd > c.macdSignal
+        ? "Above signal line"
+        : c.macd < c.macdSignal
+          ? "Below signal line"
+          : "Equal to signal line"
+      : "--";
+
+  $("bb").textContent = fmt(c.bb);
+
+  $("bbs").textContent = Number.isFinite(c.bb)
+    ? c.close > c.bb ? "Above middle band" : "Below middle band"
+    : "--";
+
+  $("atr").textContent = fmt(c.atr);
+
+  $("st").textContent =
+    c.stDirection === 1 ? "UP"
+      : c.stDirection === -1 ? "DOWN"
+      : "--";
+
+  $("sts").textContent =
+    c.stDirection === 1 ? "Bullish direction"
+      : c.stDirection === -1 ? "Bearish direction"
+      : "--";
+
+  $("counter").textContent =
+    (index + 1) + " / " + candles.length;
+
+  $("replay").value = index;
+  $("candleDate").textContent = c.date;
+
+  $("prev").disabled = index === 0;
+  $("next").disabled = index === candles.length - 1;
+
   drawChart();
 }
-function drawChart(){
-  const canvas=$("chart"),ctx=canvas.getContext("2d");
-  const w=canvas.width,h=canvas.height;
-  ctx.clearRect(0,0,w,h);
-  const start=Math.max(0,index-79), arr=candles.slice(start,index+1);
-  if(arr.length<2)return;
-  const min=Math.min(...arr.map(c=>c.low));
-  const max=Math.max(...arr.map(c=>c.high));
-  const range=max-min||1;
-  const y=v=>h-18-(v-min)/range*(h-36);
-  ctx.strokeStyle="#26354a";ctx.lineWidth=1;
-  for(let k=0;k<5;k++){
-    const yy=18+k*(h-36)/4;
-    ctx.beginPath();ctx.moveTo(45,yy);ctx.lineTo(w-10,yy);ctx.stroke();
+
+function drawChart() {
+  const canvas = $("chart");
+  const ctx = canvas.getContext("2d");
+
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const start = Math.max(0, index - 79);
+  const arr = candles.slice(start, index + 1);
+
+  if (arr.length < 2) return;
+
+  const min = Math.min(...arr.map(c => c.low));
+  const max = Math.max(...arr.map(c => c.high));
+  const range = max - min || 1;
+
+  const y = v => h - 18 - (v - min) / range * (h - 36);
+
+  ctx.strokeStyle = "#26354a";
+  ctx.lineWidth = 1;
+
+  for (let k = 0; k < 5; k++) {
+    const yy = 18 + k * (h - 36) / 4;
+    ctx.beginPath();
+    ctx.moveTo(45, yy);
+    ctx.lineTo(w - 10, yy);
+    ctx.stroke();
   }
-  ctx.font="12px Arial";ctx.fillStyle="#8fa1b9";
-  ctx.fillText(fmt(max),3,18);ctx.fillText(fmt(min),3,h-5);
+
+  ctx.font = "12px Arial";
+  ctx.fillStyle = "#8fa1b9";
+  ctx.fillText(fmt(max), 3, 18);
+  ctx.fillText(fmt(min), 3, h - 5);
+
   ctx.beginPath();
-  arr.forEach((c,i)=>{
-    const x=48+i*(w-65)/Math.max(1,arr.length-1);
-    if(i===0)ctx.moveTo(x,y(c.close));else ctx.lineTo(x,y(c.close));
+
+  arr.forEach((c, i) => {
+    const x = 48 + i * (w - 65) / Math.max(1, arr.length - 1);
+
+    if (i === 0) ctx.moveTo(x, y(c.close));
+    else ctx.lineTo(x, y(c.close));
   });
-  ctx.strokeStyle="#54a9ff";ctx.lineWidth=2;ctx.stroke();
-  const last=arr[arr.length-1];
-  ctx.fillStyle="#27d69a";ctx.beginPath();
-  ctx.arc(w-17,y(last.close),4,0,Math.PI*2);ctx.fill();
+
+  ctx.strokeStyle = "#54a9ff";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  const last = arr[arr.length - 1];
+
+  ctx.fillStyle = "#27d69a";
+  ctx.beginPath();
+  ctx.arc(w - 17, y(last.close), 4, 0, Math.PI * 2);
+  ctx.fill();
 }
-function move(n){
-  index=Math.max(0,Math.min(candles.length-1,n));
+
+function move(n) {
+  index = Math.max(0, Math.min(candles.length - 1, n));
   render();
 }
-$("loadBtn").onclick=()=>{
-  const file=$("csvFile").files[0];
-  if(!file){$("status").textContent="Choose your CSV file first.";return;}
-  const reader=new FileReader();
-  reader.onload=()=>{
-    try{
-      candles=parseCSV(reader.result);
+
+$("loadBtn").onclick = () => {
+  const file = $("csvFile").files[0];
+
+  if (!file) {
+    $("status").textContent = "Choose your CSV file first.";
+    return;
+  }
+
+  const reader = new FileReader();
+
+  reader.onload = () => {
+    try {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+        $("play").textContent = "PLAY";
+      }
+
+      candles = parseCSV(reader.result);
       calculate(candles);
-      index=Math.min(100,candles.length-1);
-      $("replay").max=candles.length-1;
-      $("replay").disabled=false;
-      ["prev","next","play"].forEach(id=>$(id).disabled=false);
-      $("status").textContent="Loaded "+candles.length.toLocaleString()+" historical candles. No live feed connected.";
+
+      index = Math.min(100, candles.length - 1);
+
+      $("replay").max = candles.length - 1;
+      $("replay").disabled = false;
+
+      ["prev", "next", "play"].forEach(id => {
+        $(id).disabled = false;
+      });
+
+      $("status").textContent =
+        "Loaded " + candles.length.toLocaleString() +
+        " historical candles. No live feed connected.";
+
       render();
-    }catch(e){$("status").textContent="Could not load CSV: "+e.message;}
+    } catch (e) {
+      $("status").textContent = "Could not load CSV: " + e.message;
+    }
   };
+
   reader.readAsText(file);
 };
-$("prev").onclick=()=>move(index-1);
-$("next").onclick=()=>move(index+1);
-$("replay").oninput=e=>move(Number(e.target.value));
-$("play").onclick=()=>{
-  if(timer){clearInterval(timer);timer=null;$("play").textContent="PLAY";return;}
-  $("play").textContent="PAUSE";
-  timer=setInterval(()=>{
-    if(index>=candles.length-1){
-      clearInterval(timer);timer=null;$("play").textContent="PLAY";return;
+
+$("prev").onclick = () => move(index - 1);
+$("next").onclick = () => move(index + 1);
+$("replay").oninput = e => move(Number(e.target.value));
+
+$("play").onclick = () => {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+    $("play").textContent = "PLAY";
+    return;
+  }
+
+  $("play").textContent = "PAUSE";
+
+  timer = setInterval(() => {
+    if (index >= candles.length - 1) {
+      clearInterval(timer);
+      timer = null;
+      $("play").textContent = "PLAY";
+      return;
     }
-    move(index+1);
-  },350);
+
+    move(index + 1);
+  }, 350);
 };
 </script>
 </body>
